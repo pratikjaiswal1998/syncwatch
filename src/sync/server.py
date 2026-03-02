@@ -1,5 +1,7 @@
 import asyncio
 import hmac
+import json
+import time
 import websockets
 from websockets.server import WebSocketServerProtocol
 from typing import Optional, Callable
@@ -14,16 +16,26 @@ class SyncServer:
     def __init__(self, auth_token: str, port: int = 0):
         self.auth_token = auth_token
         self.port = port
-        self._clients: dict = {}
+        self._clients: dict[int, dict] = {}
         self._host_state = SyncState()
         self._server = None
+        self._failed_auths = 0
+        self._lockout_until = 0.0
 
         self.on_peer_connected: Optional[Callable] = None
         self.on_peer_disconnected: Optional[Callable] = None
         self.on_state_received: Optional[Callable] = None
 
     async def start(self) -> int:
-        self._server = await websockets.serve(self._handler, "localhost", self.port)
+        self._server = await websockets.serve(
+            self._handler,
+            "localhost",
+            self.port,
+            max_size=65_536,
+            max_connections=5,
+            ping_interval=20,
+            ping_timeout=10,
+        )
         self.port = self._server.sockets[0].getsockname()[1]
         logger.info(f"SyncServer started on port {self.port}")
         return self.port
@@ -35,7 +47,12 @@ class SyncServer:
 
     async def _handler(self, ws: WebSocketServerProtocol):
         name = None
+        client_id = id(ws)
         try:
+            if time.monotonic() < self._lockout_until:
+                await ws.send(make(MsgType.AUTH_FAIL))
+                return
+
             raw = await asyncio.wait_for(ws.recv(), timeout=10)
             msg = parse(raw)
 
@@ -43,11 +60,23 @@ class SyncServer:
                 str(msg.get("token", "")), self.auth_token
             ):
                 await ws.send(make(MsgType.AUTH_FAIL))
+                self._failed_auths += 1
+                if self._failed_auths >= 10:
+                    self._lockout_until = time.monotonic() + 30
+                    self._failed_auths = 0
                 return
 
+            self._failed_auths = 0
+
             name = msg.get("name", "Friend")
+
+            for existing in self._clients.values():
+                if existing["name"] == name:
+                    await ws.send(make(MsgType.AUTH_FAIL))
+                    return
+
             await ws.send(make(MsgType.AUTH_OK, name=name))
-            self._clients[name] = ws
+            self._clients[client_id] = {"ws": ws, "name": name}
 
             if self.on_peer_connected:
                 self.on_peer_connected(name)
@@ -64,11 +93,17 @@ class SyncServer:
                 elif msg["type"] == MsgType.PING:
                     await ws.send(make(MsgType.PONG))
 
-        except (websockets.exceptions.ConnectionClosed, asyncio.TimeoutError, Exception) as e:
-            logger.debug(f"Client handler error: {e}")
+        except websockets.exceptions.ConnectionClosed:
+            logger.debug(f"Client disconnected: {name or 'unknown'}")
+        except asyncio.TimeoutError:
+            logger.debug("Client auth timed out")
+        except json.JSONDecodeError:
+            logger.warning("Malformed JSON from client")
+        except Exception:
+            logger.warning("Unexpected error in client handler", exc_info=True)
         finally:
-            if name and name in self._clients:
-                del self._clients[name]
+            if client_id in self._clients:
+                del self._clients[client_id]
             if name and self.on_peer_disconnected:
                 self.on_peer_disconnected(name)
 
@@ -78,6 +113,6 @@ class SyncServer:
             return
         msg = make(MsgType.STATE, **state.to_dict())
         await asyncio.gather(
-            *[ws.send(msg) for ws in self._clients.values()],
+            *[c["ws"].send(msg) for c in self._clients.values()],
             return_exceptions=True,
         )

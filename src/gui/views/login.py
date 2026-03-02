@@ -1,3 +1,4 @@
+import re
 import tkinter as tk
 from tkinter import messagebox
 import webbrowser
@@ -59,6 +60,14 @@ class LoginView:
         name = self._name_var.get().strip()
         if not name:
             messagebox.showwarning("Display Name", "Please enter your display name.",
+                                   parent=self._parent)
+            return None
+        if len(name) > 32:
+            messagebox.showwarning("Display Name", "Name must be 32 characters or fewer.",
+                                   parent=self._parent)
+            return None
+        if not re.match(r'^[\w\s\-\.]+$', name):
+            messagebox.showwarning("Display Name", "Name can only contain letters, numbers, spaces, hyphens, and dots.",
                                    parent=self._parent)
             return None
         return name
